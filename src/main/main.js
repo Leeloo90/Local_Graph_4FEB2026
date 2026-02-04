@@ -5,6 +5,7 @@ const fs = require('fs');
 const { v4: uuidv4 } = require('uuid');
 const ffmpeg = require('fluent-ffmpeg');
 const chokidar = require('chokidar');
+const XmlParser = require('./services/XmlParser');
 
 // =============================================================================
 // DATABASE INITIALIZATION (v4.5 Schema)
@@ -194,6 +195,22 @@ function initializeDatabase() {
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (multicam_id) REFERENCES multicams(id) ON DELETE CASCADE,
       FOREIGN KEY (media_id) REFERENCES media_library(id) ON DELETE CASCADE
+    );
+
+    -- 11. MULTICAM LINKS TABLE (XML-based Virtual Multicam relationships)
+    CREATE TABLE IF NOT EXISTS multicam_links (
+      id TEXT PRIMARY KEY,
+      multicam_id TEXT NOT NULL,
+      asset_id TEXT NOT NULL,
+      timeline_start INTEGER NOT NULL,
+      timeline_end INTEGER NOT NULL,
+      source_in INTEGER NOT NULL,
+      source_out INTEGER NOT NULL,
+      track_type TEXT NOT NULL,
+      track_index INTEGER NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (multicam_id) REFERENCES multicams(id) ON DELETE CASCADE,
+      FOREIGN KEY (asset_id) REFERENCES media_library(id) ON DELETE CASCADE
     );
   `);
 }
@@ -896,6 +913,20 @@ ipcMain.handle('project:select-image', async () => {
   return result.filePaths[0];
 });
 
+ipcMain.handle('dialog:select-xml', async () => {
+  const result = await dialog.showOpenDialog({
+    properties: ['openFile'],
+    filters: [
+      { name: 'XML Files', extensions: ['xml'] },
+      { name: 'All Files', extensions: ['*'] }
+    ],
+    title: 'Select FCP7 XML File'
+  });
+
+  if (result.canceled) return null;
+  return result.filePaths[0];
+});
+
 // =============================================================================
 // IPC HANDLERS - FORENSIC MEDIA INGEST
 // =============================================================================
@@ -1466,6 +1497,190 @@ ipcMain.handle('multicam:update-tracks', async (event, updates) => {
     return { success: true };
   } catch (error) {
     console.error('Error updating track assignments:', error);
+    return { success: false, error: error.message };
+  }
+});
+
+// =============================================================================
+// IPC HANDLERS - XML MULTICAM IMPORT (Virtual Multicam System)
+// =============================================================================
+
+// Parse XML file and verify files
+ipcMain.handle('media:import-xml', async (event, xmlPath, projectId) => {
+  try {
+    const xmlParser = new XmlParser(db);
+    const result = await xmlParser.parseXmlFile(xmlPath, projectId);
+
+    if (!result.success) {
+      return result;
+    }
+
+    // Convert verification.fileMap (Map) to plain object for IPC serialization
+    let fileMapPlain = {};
+    if (result.verification && result.verification.fileMap) {
+      try {
+        if (result.verification.fileMap instanceof Map) {
+          result.verification.fileMap.forEach((v, k) => { fileMapPlain[k] = v; });
+        } else if (typeof result.verification.fileMap === 'object') {
+          fileMapPlain = { ...result.verification.fileMap };
+        }
+      } catch (e) {
+        fileMapPlain = {};
+      }
+    }
+
+    return {
+      success: true,
+      multicamName: result.multicamName,
+      timebase: result.timebase,
+      startTimecode: result.startTimecode,
+      clips: result.clips,
+      verification: {
+        ...result.verification,
+        fileMap: fileMapPlain
+      }
+    };
+  } catch (error) {
+    console.error('Error parsing XML:', error);
+    return { success: false, error: error.message };
+  }
+});
+
+// Get multicam structure (all links for Virtual Multicam playback)
+ipcMain.handle('media:get-multicam-structure', async (event, multicamId) => {
+  try {
+    const links = db.prepare(`
+      SELECT
+        ml.*,
+        m.clean_name,
+        m.file_path,
+        m.thumbnail_path,
+        m.media_type,
+        m.duration,
+        m.fps
+      FROM multicam_links ml
+      JOIN media_library m ON ml.asset_id = m.id
+      WHERE ml.multicam_id = ?
+      ORDER BY ml.track_index, ml.timeline_start
+    `).all(multicamId);
+
+    return { success: true, links };
+  } catch (error) {
+    console.error('Error getting multicam structure:', error);
+    return { success: false, error: error.message };
+  }
+});
+
+// Create multicam from parsed XML data
+ipcMain.handle('xml:create-multicam', async (event, projectId, binId, multicamName, timebase, clips, fileMapObject) => {
+  try {
+    const multicamId = uuidv4();
+    const now = new Date().toISOString();
+
+    // Create the multicam asset entry in media_library
+    db.prepare(`
+      INSERT INTO media_library (
+        id, project_id, bin_id, file_name, clean_name, file_path,
+        media_type, fps, asset_type, thumbnail_path, processing_status,
+        date_created, has_transcript
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      multicamId,
+      projectId,
+      binId,
+      `${multicamName}.multicam`,
+      multicamName,
+      '', // No file path for virtual multicam
+      'Multicam',
+      timebase,
+      'multicam',
+      null,
+      'complete',
+      now,
+      0
+    );
+
+    // Create multicam entry in multicams table
+    db.prepare(`
+      INSERT INTO multicams (id, name, project_id, bin_id, colour, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(multicamId, multicamName, projectId, binId, '#F59E0B', now);
+
+    // Create multicam_links for each clip
+    const linkStmt = db.prepare(`
+      INSERT INTO multicam_links (
+        id, multicam_id, asset_id, timeline_start, timeline_end,
+        source_in, source_out, track_type, track_index
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    db.transaction(() => {
+      clips.forEach(clip => {
+        const assetId = fileMapObject[clip.filePath];
+        if (!assetId) {
+          console.warn(`No asset ID found for: ${clip.filePath}`);
+          return;
+        }
+
+        linkStmt.run(
+          uuidv4(),
+          multicamId,
+          assetId,
+          clip.timelineStart,
+          clip.timelineEnd,
+          clip.sourceIn,
+          clip.sourceOut,
+          clip.trackType,
+          clip.trackIndex
+        );
+      });
+    })();
+
+    console.log(`Created Virtual Multicam: ${multicamName} (${multicamId})`);
+
+    return {
+      success: true,
+      multicamId,
+      multicamName
+    };
+  } catch (error) {
+    console.error('Error creating multicam from XML:', error);
+    return { success: false, error: error.message };
+  }
+});
+
+// Move source files to "Synced Assets" bin (Auto-Binning)
+ipcMain.handle('xml:organize-files', async (event, projectId, parentBinId, assetIds) => {
+  try {
+    // Create or get "Synced Assets" sub-bin
+    let syncedBin = db.prepare(`
+      SELECT id FROM bins
+      WHERE project_id = ? AND parent_id ${parentBinId ? '= ?' : 'IS NULL'} AND name = 'Synced Assets'
+    `).get(parentBinId ? [projectId, parentBinId] : [projectId]);
+
+    if (!syncedBin) {
+      const binId = uuidv4();
+      db.prepare(`
+        INSERT INTO bins (id, project_id, parent_id, name, colour, bin_type)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(binId, projectId, parentBinId, 'Synced Assets', 'amber', 'bin');
+      syncedBin = { id: binId };
+      console.log(`Created "Synced Assets" bin: ${binId}`);
+    }
+
+    // Move assets to the synced bin
+    const updateStmt = db.prepare('UPDATE media_library SET bin_id = ? WHERE id = ?');
+    db.transaction(() => {
+      assetIds.forEach(assetId => {
+        updateStmt.run(syncedBin.id, assetId);
+      });
+    })();
+
+    console.log(`Moved ${assetIds.length} assets to Synced Assets bin`);
+
+    return { success: true, binId: syncedBin.id };
+  } catch (error) {
+    console.error('Error organizing files:', error);
     return { success: false, error: error.message };
   }
 });

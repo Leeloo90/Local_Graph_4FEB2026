@@ -12,6 +12,9 @@
     <!-- Babel Standalone for JSX transformation -->
     <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
 
+    <!-- MP4Box.js for container demuxing -->
+    <script src="https://cdn.jsdelivr.net/npm/mp4box@0.5.2/dist/mp4box.all.min.js"></script>
+
     <!-- Tailwind CSS -->
     <script src="https://cdn.tailwindcss.com"></script>
 
@@ -213,6 +216,9 @@
 </head>
 <body class="bg-resolveBg text-resolveText">
     <div id="root"></div>
+
+    <!-- React Components -->
+    <script type="text/babel" src="./components/MulticamPlayer.jsx"></script>
 
     <!-- React Application -->
     <script type="text/babel" src="./app.js"></script>

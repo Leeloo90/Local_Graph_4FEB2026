@@ -183,6 +183,54 @@ contextBridge.exposeInMainWorld('api', {
    */
   getMulticamTranscript: (multicamId) => ipcRenderer.invoke('multicam:get-transcript', multicamId),
 
+  // ==========================================================================
+  // XML MULTICAM IMPORT (Virtual Multicam System)
+  // ==========================================================================
+
+  /**
+   * Import XML file and create Virtual Multicam
+   * @param {string} xmlPath - Path to XML file
+   * @param {string} projectId - Current project ID
+   * @returns {Promise<{success: boolean, multicamName: string, timebase: number, clips: Array, verification: Object}>}
+   */
+  importXmlMulticam: (xmlPath, projectId) => ipcRenderer.invoke('media:import-xml', xmlPath, projectId),
+
+  /**
+   * Get multicam structure (all links for Virtual Multicam playback)
+   * @param {string} multicamId
+   * @returns {Promise<{success: boolean, links: Array}>}
+   */
+  getMulticamStructure: (multicamId) => ipcRenderer.invoke('media:get-multicam-structure', multicamId),
+
+  /**
+   * Create multicam from parsed XML data
+   * @param {string} projectId
+   * @param {string} binId
+   * @param {string} multicamName
+   * @param {number} timebase
+   * @param {Array} clips
+   * @param {Object} fileMapObject
+   * @returns {Promise<{success: boolean, multicamId: string}>}
+   */
+  createMulticamFromXml: (projectId, binId, multicamName, timebase, clips, fileMapObject) =>
+    ipcRenderer.invoke('xml:create-multicam', projectId, binId, multicamName, timebase, clips, fileMapObject),
+
+  /**
+   * Organize source files into "Synced Assets" bin
+   * @param {string} projectId
+   * @param {string} parentBinId
+   * @param {Array<string>} assetIds
+   * @returns {Promise<{success: boolean, binId: string}>}
+   */
+  organizeXmlFiles: (projectId, parentBinId, assetIds) =>
+    ipcRenderer.invoke('xml:organize-files', projectId, parentBinId, assetIds),
+
+  /**
+   * Open file dialog to select XML file
+   * @returns {Promise<string|null>}
+   */
+  selectXmlFile: () => ipcRenderer.invoke('dialog:select-xml'),
+
   /**
   /**
    * Listen for transcript updates (for multicam transcript refresh)

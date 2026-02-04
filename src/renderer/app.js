@@ -576,6 +576,92 @@ function MediaPool({ project, onBack, contextMenu, setContextMenu }) {
     }
   };
 
+  const handleImportXml = async () => {
+    try {
+      // Open file dialog to select XML
+      const xmlPath = await window.api.selectXmlFile();
+      if (!xmlPath) return;
+
+      setLoading(true);
+
+      // Parse XML and verify files
+      const result = await window.api.importXmlMulticam(xmlPath, project.id);
+
+      if (!result.success) {
+        alert('Error parsing XML: ' + result.error);
+        setLoading(false);
+        return;
+      }
+
+      // Check if files are missing
+      if (result.verification.missingCount > 0) {
+        const missingList = result.verification.missingFiles.map(f => f.name).join('\n');
+        const proceed = confirm(
+          `Warning: ${result.verification.missingCount} file(s) not found in media library:\n\n${missingList}\n\n` +
+          `Click OK to import these files now, or Cancel to abort.`
+        );
+
+        if (!proceed) {
+          setLoading(false);
+          return;
+        }
+
+        // User wants to import missing files
+        alert('Please import the missing files using the Import Media button, then try importing the XML again.');
+        setLoading(false);
+        return;
+      }
+
+      // All files found, proceed with multicam creation
+      // Convert fileMap Map to plain object for IPC
+      const fileMapObject = {};
+      result.verification.fileMap.forEach((value, key) => {
+        fileMapObject[key] = value;
+      });
+
+      // Create multicam from XML
+      const createResult = await window.api.createMulticamFromXml(
+        project.id,
+        currentBin?.id || null,
+        result.multicamName,
+        result.timebase,
+        result.clips,
+        fileMapObject
+      );
+
+      if (!createResult.success) {
+        alert('Error creating multicam: ' + createResult.error);
+        setLoading(false);
+        return;
+      }
+
+      // Organize source files into "Synced Assets" bin
+      const assetIds = Object.values(fileMapObject);
+      await window.api.organizeXmlFiles(
+        project.id,
+        currentBin?.id || null,
+        assetIds
+      );
+
+      // Reload media
+      loadMedia();
+      loadBins();
+      setLoading(false);
+
+      alert(
+        `Successfully imported Virtual Multicam:\n\n` +
+        `Name: ${result.multicamName}\n` +
+        `Framerate: ${result.timebase} fps\n` +
+        `Clips: ${result.clips.length}\n\n` +
+        `Source files organized into "Synced Assets" bin.`
+      );
+    } catch (error) {
+      console.error('Error importing XML:', error);
+      alert('Error importing XML: ' + error.message);
+      setLoading(false);
+    }
+  };
+
   const handleAssetClick = (asset, event) => {
     event.stopPropagation();
     const newSelection = new Set(selectedAssets);
@@ -1097,6 +1183,18 @@ function MediaPool({ project, onBack, contextMenu, setContextMenu }) {
                 <span className="absolute right-0 top-full mt-1 px-2 py-1 bg-resolveBg border border-resolveBorder rounded text-xs whitespace-nowrap opacity-0 group-hover:opacity-100 pointer-events-none transition-opacity z-50">
                   {loading ? 'Syncing...' : 'Sync Transcripts'}
                 </span>
+              </button>
+              {/* Import XML Sync Button */}
+              <button
+                onClick={handleImportXml}
+                disabled={loading}
+                className="px-3 py-1.5 bg-amber-500 text-white rounded text-xs font-medium hover:bg-amber-600 transition-colors flex items-center space-x-1.5 disabled:opacity-50"
+                title="Import XML Sync (Virtual Multicam)"
+              >
+                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z" />
+                </svg>
+                <span>Import XML</span>
               </button>
             </div>
           </div>
@@ -2742,6 +2840,9 @@ function MulticamInspector({ asset, multicamData, onLoadMulticam }) {
   const [combinedTranscript, setCombinedTranscript] = useState(null);
   const [transcriptCoverage, setTranscriptCoverage] = useState(false);
   const [loadingTranscript, setLoadingTranscript] = useState(false);
+  const [xmlLinks, setXmlLinks] = useState(null); // For XML-imported multicams
+  const [isXmlMulticam, setIsXmlMulticam] = useState(false);
+  const [loadingXml, setLoadingXml] = useState(true);
   const videoRef = useRef(null);
 
   // Load multicam data when component mounts or asset changes
@@ -2792,6 +2893,72 @@ function MulticamInspector({ asset, multicamData, onLoadMulticam }) {
     }
   }, [multicamData?.members]);
 
+  // Check if this is an XML-imported Virtual Multicam and load structure
+  useEffect(() => {
+    const loadXmlStructure = async () => {
+      if (!asset?.id) return;
+
+      setLoadingXml(true);
+      try {
+        const result = await window.api.getMulticamStructure(asset.id);
+        if (result.success && result.links && result.links.length > 0) {
+          setXmlLinks(result.links);
+          setIsXmlMulticam(true);
+          console.log(`Loaded Virtual Multicam with ${result.links.length} links`);
+        } else {
+          setXmlLinks(null);
+          setIsXmlMulticam(false);
+        }
+      } catch (error) {
+        console.error('Error loading XML structure:', error);
+        setXmlLinks(null);
+        setIsXmlMulticam(false);
+      }
+      setLoadingXml(false);
+    };
+
+    loadXmlStructure();
+  }, [asset?.id]);
+
+  // Show loading state while checking for XML structure
+  if (loadingXml) {
+    return (
+      <div className="flex items-center justify-center h-40">
+        <div className="text-resolveTextMuted text-sm">Loading multicam data...</div>
+      </div>
+    );
+  }
+
+  // If XML-based Virtual Multicam, render the MulticamPlayer component
+  if (isXmlMulticam && xmlLinks) {
+    return (
+      <div className="space-y-4">
+        {/* Multicam Header */}
+        <div className="bg-amber-500 bg-opacity-20 border border-amber-500 rounded-lg p-3">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center space-x-3">
+              <div className="w-10 h-10 bg-amber-500 rounded flex items-center justify-center">
+                <svg className="w-6 h-6 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z" />
+                </svg>
+              </div>
+              <div>
+                <h4 className="text-sm font-semibold text-amber-400">{asset.clean_name}</h4>
+                <p className="text-xs text-resolveTextMuted">
+                  Virtual Multicam · {xmlLinks.length} clips · {asset.fps || 25} fps
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Virtual Multicam Player */}
+        <MulticamPlayer asset={asset} links={xmlLinks} fps={asset.fps || 25} />
+      </div>
+    );
+  }
+
+  // For old-style sync-based multicams, check if multicamData is loaded
   if (!multicamData) {
     return (
       <div className="flex items-center justify-center h-40">
@@ -2800,7 +2967,7 @@ function MulticamInspector({ asset, multicamData, onLoadMulticam }) {
     );
   }
 
-  // Group members by island
+  // Group members by island for traditional sync-based multicams
   const islands = {};
   multicamData.members?.forEach(member => {
     const islandId = member.island_id || 0;
@@ -2810,6 +2977,7 @@ function MulticamInspector({ asset, multicamData, onLoadMulticam }) {
 
   const islandKeys = Object.keys(islands).sort((a, b) => Number(a) - Number(b));
 
+  // Render the traditional sync-based multicam view
   return (
     <div className="space-y-4">
       {/* Multicam Header */}
