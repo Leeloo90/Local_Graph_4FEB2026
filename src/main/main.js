@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, protocol } = require('electron');
 const Database = require('better-sqlite3');
 const path = require('path');
 const fs = require('fs');
@@ -23,12 +23,46 @@ const mediaThumbnailsPath = path.join(appDataPath, 'media_thumbnails');
 if (!fs.existsSync(projectThumbnailsPath)) {
   fs.mkdirSync(projectThumbnailsPath, { recursive: true });
 }
+// IPC: read a file and return buffer for renderer (used by WebCodecs player)
+ipcMain.handle('file:read-buffer', async (event, filePath) => {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) {
+      throw new Error(`File not found: ${filePath}`);
+    }
+    const buf = fs.readFileSync(filePath);
+    // Return as Uint8Array which serializes properly over IPC
+    return new Uint8Array(buf);
+  } catch (err) {
+    console.error('file:read-buffer error:', err.message);
+    throw err;
+  }
+});
 if (!fs.existsSync(mediaThumbnailsPath)) {
   fs.mkdirSync(mediaThumbnailsPath, { recursive: true });
 }
 
 // Enable foreign keys
 db.pragma('foreign_keys = ON');
+
+// Global uncaught handlers - write to userData for post-mortem
+const globalLogPath = path.join(app.getPath('userData'), 'start-error.log');
+function logMainError(msg) {
+  try {
+    const line = `[${new Date().toISOString()}] ${msg}\n`;
+    fs.appendFileSync(globalLogPath, line);
+    console.error(msg);
+  } catch (e) {
+    console.error('Failed to write global log', e);
+  }
+}
+
+process.on('uncaughtException', (err) => {
+  logMainError('UNCAUGHT EXCEPTION: ' + (err && err.stack ? err.stack : String(err)));
+});
+
+process.on('unhandledRejection', (reason) => {
+  logMainError('UNHANDLED REJECTION: ' + (reason && reason.stack ? reason.stack : String(reason)));
+});
 
 function initializeDatabase() {
   db.exec(`
@@ -223,7 +257,6 @@ try {
   const hasThumbnailPath = tableInfo.some(col => col.name === 'thumbnail_path');
 
   if (!hasThumbnailPath) {
-    console.log('Running migration: Adding thumbnail_path column to media_library');
     db.prepare('ALTER TABLE media_library ADD COLUMN thumbnail_path TEXT').run();
   }
 } catch (error) {
@@ -236,7 +269,6 @@ try {
   const hasWaveformData = tableInfo.some(col => col.name === 'waveform_data');
 
   if (!hasWaveformData) {
-    console.log('Running migration: Adding waveform_data column to media_library');
     db.prepare('ALTER TABLE media_library ADD COLUMN waveform_data TEXT').run();
   }
 } catch (error) {
@@ -249,7 +281,6 @@ try {
   const hasProcessingStatus = tableInfo.some(col => col.name === 'processing_status');
 
   if (!hasProcessingStatus) {
-    console.log('Running migration: Adding processing_status column to media_library');
     db.prepare("ALTER TABLE media_library ADD COLUMN processing_status TEXT DEFAULT 'complete'").run();
   }
 } catch (error) {
@@ -262,7 +293,6 @@ try {
   const hasBinType = tableInfo.some(col => col.name === 'bin_type');
 
   if (!hasBinType) {
-    console.log('Running migration: Adding bin_type column to bins');
     db.prepare("ALTER TABLE bins ADD COLUMN bin_type TEXT DEFAULT 'bin'").run();
   }
 } catch (error) {
@@ -275,7 +305,6 @@ try {
   const hasClassification = tableInfo.some(col => col.name === 'classification');
 
   if (!hasClassification) {
-    console.log('Running migration: Adding classification column to media_library');
     db.prepare("ALTER TABLE media_library ADD COLUMN classification TEXT").run();
   }
 } catch (error) {
@@ -288,7 +317,6 @@ try {
   const hasShotType = tableInfo.some(col => col.name === 'asset_shot_type');
 
   if (!hasShotType) {
-    console.log('Running migration: Adding asset_shot_type column to media_library');
     db.prepare("ALTER TABLE media_library ADD COLUMN asset_shot_type TEXT").run();
   }
 } catch (error) {
@@ -301,7 +329,6 @@ try {
   const hasKeywords = tableInfo.some(col => col.name === 'asset_keywords');
 
   if (!hasKeywords) {
-    console.log('Running migration: Adding asset_keywords column to media_library');
     db.prepare("ALTER TABLE media_library ADD COLUMN asset_keywords TEXT").run();
   }
 } catch (error) {
@@ -314,7 +341,6 @@ try {
   const hasAssetType = tableInfo.some(col => col.name === 'asset_type');
 
   if (!hasAssetType) {
-    console.log('Running migration: Adding asset_type column to media_library');
     db.prepare("ALTER TABLE media_library ADD COLUMN asset_type TEXT DEFAULT 'clip'").run();
   }
 } catch (error) {
@@ -327,7 +353,6 @@ try {
   const hasMulticamId = tableInfo.some(col => col.name === 'multicam_id');
 
   if (!hasMulticamId) {
-    console.log('Running migration: Adding multicam_id column to media_library');
     db.prepare("ALTER TABLE media_library ADD COLUMN multicam_id TEXT").run();
   }
 } catch (error) {
@@ -391,8 +416,6 @@ async function processMediaInBackground(mediaId, filePath, mediaCategory, audioC
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('media:updated', updatedMedia);
     }
-
-    console.log(`Background processing complete for ${mediaId}: status=${processingStatus}`);
   } catch (dbError) {
     console.error(`Database update error for ${mediaId}:`, dbError.message);
   }
@@ -431,7 +454,19 @@ function createWindow() {
   mainWindow.webContents.openDevTools();
 }
 
-app.on('ready', createWindow);
+app.on('ready', () => {
+  protocol.registerFileProtocol('local-video', (request, callback) => {
+    const url = request.url.substr(14); // strip "local-video://"
+    try {
+      return callback({ path: path.normalize(decodeURI(url)) });
+    }
+    catch (error) {
+      console.error('ERROR: registerFileProtocol: Could not get file path:', error);
+    }
+  });
+
+  createWindow();
+});
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
@@ -620,7 +655,6 @@ function generateVideoThumbnail(videoPath, mediaId) {
         size: '320x?', // Width 320px, height auto-scaled
       })
       .on('end', () => {
-        console.log(`Thumbnail generated: ${thumbnailFileName}`);
         resolve(thumbnailPath);
       })
       .on('error', (err) => {
@@ -657,7 +691,6 @@ function generateWaveformData(filePath, numChannels = 2, targetSamples = 500) {
         if (err.message.includes('does not contain any stream') ||
             err.message.includes('Output file is empty') ||
             err.message.includes('no audio')) {
-          console.log(`No audio stream in: ${path.basename(filePath)}`);
         } else {
           console.error(`Waveform generation error for ${path.basename(filePath)}:`, err.message);
         }
@@ -669,7 +702,6 @@ function generateWaveformData(filePath, numChannels = 2, targetSamples = 500) {
           const buffer = Buffer.concat(chunks);
 
           if (buffer.length < 4) {
-            console.log(`Insufficient audio data in: ${path.basename(filePath)}`);
             return resolve(null);
           }
 
@@ -726,7 +758,6 @@ function generateWaveformData(filePath, numChannels = 2, targetSamples = 500) {
             waveformData[ch.toString()] = channelWaveform;
           }
 
-          console.log(`Multichannel waveform generated: ${actualChannels} channels, ${waveformData["0"]?.length || 0} points each for ${path.basename(filePath)}`);
           resolve(JSON.stringify(waveformData));
         } catch (err) {
           console.error(`Waveform processing error:`, err.message);
@@ -1360,7 +1391,6 @@ function parseTimecodeToSeconds(tc, fps = 25) {
 function generateMulticamTranscript(multicamId) {
   // Check coverage first
   if (!checkMulticamTranscriptCoverage(multicamId)) {
-    console.log(`Multicam ${multicamId} does not have complete transcript coverage`);
     return null;
   }
 
@@ -1430,7 +1460,6 @@ function generateMulticamTranscript(multicamId) {
       // Check if this segment extends beyond our current end
       if (adjustedEndSeconds > currentTimelineEnd) {
         // This segment continues after the current one ends, but we skip the overlapping part
-        console.log(`Skipping overlapping start of segment from ${segment.time_in} to ${segment.time_out} (offset: ${timeOffsetSeconds.toFixed(1)}s)`);
       }
       continue;
     }
@@ -1454,11 +1483,7 @@ function generateMulticamTranscript(multicamId) {
 
     // Update timeline position
     currentTimelineEnd = adjustedEndSeconds;
-
-    console.log(`Including segment: ${segment.speaker} "${segment.segment_text.substring(0, 50)}..." (${adjustedStartSeconds.toFixed(1)}s - ${adjustedEndSeconds.toFixed(1)}s)`);
   }
-
-  console.log(`Combined transcript: ${combinedSegments.length} segments from ${members.length} clips`);
 
   return {
     segments: combinedSegments,
@@ -1618,7 +1643,6 @@ ipcMain.handle('xml:create-multicam', async (event, projectId, binId, multicamNa
       clips.forEach(clip => {
         const assetId = fileMapObject[clip.filePath];
         if (!assetId) {
-          console.warn(`No asset ID found for: ${clip.filePath}`);
           return;
         }
 
@@ -1635,8 +1659,6 @@ ipcMain.handle('xml:create-multicam', async (event, projectId, binId, multicamNa
         );
       });
     })();
-
-    console.log(`Created Virtual Multicam: ${multicamName} (${multicamId})`);
 
     return {
       success: true,
@@ -1665,7 +1687,6 @@ ipcMain.handle('xml:organize-files', async (event, projectId, parentBinId, asset
         VALUES (?, ?, ?, ?, ?, ?)
       `).run(binId, projectId, parentBinId, 'Synced Assets', 'amber', 'bin');
       syncedBin = { id: binId };
-      console.log(`Created "Synced Assets" bin: ${binId}`);
     }
 
     // Move assets to the synced bin
@@ -1675,8 +1696,6 @@ ipcMain.handle('xml:organize-files', async (event, projectId, parentBinId, asset
         updateStmt.run(syncedBin.id, assetId);
       });
     })();
-
-    console.log(`Moved ${assetIds.length} assets to Synced Assets bin`);
 
     return { success: true, binId: syncedBin.id };
   } catch (error) {
@@ -1722,19 +1741,15 @@ ipcMain.handle('transcript:sync', async (event, projectId) => {
         const srtxPath = path.join(project.transcripts_folder_path, file);
         processSrtx(asset.id, srtxPath);
         processed++;
-        console.log(`Synced transcript: ${cleanMatchName}.srtx → Asset ${asset.id}`);
       } catch (error) {
         console.error(`Error processing ${file}:`, error);
       }
-    } else {
-      console.log(`No matching asset found for transcript: ${cleanMatchName}.srtx`);
     }
   }
 
   // Start auto-watcher after first successful sync
   if (processed > 0 && !transcriptWatchers.has(projectId)) {
     startTranscriptWatcher(projectId, project.transcripts_folder_path);
-    console.log(`Auto-watcher activated for project ${projectId}`);
   }
 
   // Notify renderer about transcript updates for multicam refresh

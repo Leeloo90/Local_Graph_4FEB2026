@@ -5,9 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Story Graph | Forensic Narrative Engine</title>
 
-    <!-- React 18 (Production) -->
-    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
-    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <!-- React 18 (Development) - Switched to catch render loops/errors before crash -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
 
     <!-- Babel Standalone for JSX transformation -->
     <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
@@ -217,10 +217,23 @@
 <body class="bg-resolveBg text-resolveText">
     <div id="root"></div>
 
-    <!-- React Components -->
-    <script type="text/babel" src="./components/MulticamPlayer.jsx"></script>
+        <!-- React Application -->
+        <!-- Safety: define dragEvent global to avoid ReferenceError from legacy inline handlers -->
+        <script>
+            if (typeof window.dragEvent === 'undefined') {
+                window.dragEvent = null;
+            }
+            // Capture uncaught errors and forward to console with stack for debugging
+            window.addEventListener('error', (ev) => {
+                try { console.error('Uncaught error (window):', ev.error || ev.message, ev.filename, ev.lineno, ev.colno); } catch(e){}
+            });
+            window.addEventListener('unhandledrejection', (ev) => {
+                try { console.error('Unhandled rejection (window):', ev.reason); } catch(e){}
+            });
+        </script>
 
-    <!-- React Application -->
-    <script type="text/babel" src="./app.js"></script>
+        <!-- Ensure MulticamPlayer global is defined for legacy compiled app.js inspector -->
+        <script type="text/babel" src="./components/MulticamPlayer.jsx"></script>
+        <script type="text/babel" src="./app.js"></script>
 </body>
 </html>

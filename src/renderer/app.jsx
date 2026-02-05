@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
+import MulticamPlayer from './components/MulticamPlayer.jsx';
 
 const App = () => {
     const [project, setProject] = useState(null);
@@ -10,6 +11,7 @@ const App = () => {
     const [dragBoxStart, setDragBoxStart] = useState(null);
     const [dragBoxEnd, setDragBoxEnd] = useState(null);
     const [draggingAssets, setDraggingAssets] = useState(null);
+    const [multicamLinks, setMulticamLinks] = useState([]);
 
     // Initial Load: Check for existing project
     useEffect(() => {
@@ -87,6 +89,18 @@ const App = () => {
             setSelectedAssets(newSelection);
             setActiveAsset(asset);
             setLastSelectedId(asset.id);
+        }
+        // If selected asset is a multicam, fetch structure
+        if (asset?.asset_type === 'multicam') {
+            window.api.getMulticamStructure(asset.id).then(res => {
+                if (res?.success) setMulticamLinks(res.links || []);
+                else setMulticamLinks([]);
+            }).catch(err => {
+                console.error('getMulticamStructure error:', err);
+                setMulticamLinks([]);
+            });
+        } else {
+            setMulticamLinks([]);
         }
     };
 
@@ -279,19 +293,26 @@ const App = () => {
                     </div>
                     <div className="flex-1 overflow-y-auto">
                         {activeAsset ? (
-                            <div className="p-4 space-y-4">
-                                <div className="text-resolveAccent text-xs font-bold uppercase border-b border-gray-700 pb-1">File Info</div>
-                                <div className="grid grid-cols-2 gap-y-1 text-[10px]">
-                                    <span className="text-gray-500">Path:</span> <span className="truncate">{activeAsset.file_path}</span>
-                                    <span className="text-gray-500">Start TC:</span> <span>{activeAsset.file_start_tc}</span>
-                                    <span className="text-gray-500">Duration:</span> <span>{activeAsset.duration}s</span>
+                            // If multicam, render the MulticamPlayer with fetched links
+                            activeAsset.asset_type === 'multicam' ? (
+                                <div className="p-4">
+                                    <MulticamPlayer asset={activeAsset} links={multicamLinks} fps={activeAsset.fps || 25} />
                                 </div>
+                            ) : (
+                                <div className="p-4 space-y-4">
+                                    <div className="text-resolveAccent text-xs font-bold uppercase border-b border-gray-700 pb-1">File Info</div>
+                                    <div className="grid grid-cols-2 gap-y-1 text-[10px]">
+                                        <span className="text-gray-500">Path:</span> <span className="truncate">{activeAsset.file_path}</span>
+                                        <span className="text-gray-500">Start TC:</span> <span>{activeAsset.file_start_tc}</span>
+                                        <span className="text-gray-500">Duration:</span> <span>{activeAsset.duration}s</span>
+                                    </div>
 
-                                <div className="text-resolveAccent text-xs font-bold uppercase border-b border-gray-700 pb-1 mt-6">Transcript</div>
-                                <div className="bg-resolveBg p-3 rounded h-40 overflow-y-auto text-xs leading-relaxed font-serif italic text-gray-400">
-                                    {activeAsset.has_transcript ? "Ready for text-based editing..." : "No transcript linked. Click Sync to process watch folder."}
+                                    <div className="text-resolveAccent text-xs font-bold uppercase border-b border-gray-700 pb-1 mt-6">Transcript</div>
+                                    <div className="bg-resolveBg p-3 rounded h-40 overflow-y-auto text-xs leading-relaxed font-serif italic text-gray-400">
+                                        {activeAsset.has_transcript ? "Ready for text-based editing..." : "No transcript linked. Click Sync to process watch folder."}
+                                    </div>
                                 </div>
-                            </div>
+                            )
                         ) : (
                             <div className="flex-1 flex items-center justify-center text-[10px] text-gray-600 italic p-4">Select an asset to view metadata</div>
                         )}

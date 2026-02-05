@@ -1,6 +1,6 @@
 /**
- * Professional WebCodecs-Based Multicam Player
- * Frame-accurate video decoding with sample-accurate audio mixing
+ * Multicam Player - Single Track Selection
+ * One video track + one audio track at a time for perfect sync
  */
 
 const { useState, useEffect, useRef, useCallback } = React;
@@ -8,45 +8,33 @@ const { useState, useEffect, useRef, useCallback } = React;
 function MulticamPlayer({ asset, links, fps = 25 }) {
   // State
   const [activeVideoTrack, setActiveVideoTrack] = useState(1);
-  const [audioTracks, setAudioTracks] = useState([]);
-  const [mutedTracks, setMutedTracks] = useState(new Set());
+  const [activeAudioTrack, setActiveAudioTrack] = useState(1);
+  const [availableVideoTracks, setAvailableVideoTracks] = useState([]);
+  const [availableAudioTracks, setAvailableAudioTracks] = useState([]);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [loading, setLoading] = useState(true);
   const [currentVideoClip, setCurrentVideoClip] = useState(null);
+  const [currentAudioClip, setCurrentAudioClip] = useState(null);
 
   // Refs
-  const canvasRef = useRef(null);
-  const audioContextRef = useRef(null);
+  const videoRef = useRef(null);
+  const audioRef = useRef(null);
   const playbackTimeRef = useRef(0);
-  const playbackStartTimeRef = useRef(0);
-  const playbackStartPositionRef = useRef(0);
   const animationFrameRef = useRef(null);
   const currentVideoClipRef = useRef(null);
-  const currentAudioClipsRef = useRef({});
-
-  // WebCodecs refs
-  const videoDecoderRef = useRef(null);
-  const videoDecoderConfigRef = useRef(null);
-  const audioDecodersRef = useRef({}); // One decoder per track
-  const audioSourceNodesRef = useRef({}); // Currently playing audio nodes
-  const demuxerCacheRef = useRef(new Map()); // Cache demuxed file data
-  const videoElementRef = useRef(null); // Reusable video element for frame extraction
+  const currentAudioClipRef = useRef(null);
+  const isSeeking = useRef(false);
 
   // Organize links by track type and index
   const organizedTracks = React.useMemo(() => {
     if (!links || links.length === 0) return { video: {}, audio: {} };
 
-    console.log(`[MulticamPlayer] Received ${links.length} links`);
-
     const video = {};
     const audio = {};
 
     links.forEach(link => {
-      console.log(`  ${link.track_type} track ${link.track_index}: ${link.clean_name}`,
-        `timeline: ${link.timeline_start}-${link.timeline_end}, source: ${link.source_in}-${link.source_out}`);
-
       if (link.track_type === 'video') {
         if (!video[link.track_index]) video[link.track_index] = [];
         video[link.track_index].push(link);
@@ -60,8 +48,6 @@ function MulticamPlayer({ asset, links, fps = 25 }) {
     Object.values(video).forEach(track => track.sort((a, b) => a.timeline_start - b.timeline_start));
     Object.values(audio).forEach(track => track.sort((a, b) => a.timeline_start - b.timeline_start));
 
-    console.log(`[MulticamPlayer] Organized into ${Object.keys(video).length} video tracks, ${Object.keys(audio).length} audio tracks`);
-
     return { video, audio };
   }, [links]);
 
@@ -73,508 +59,308 @@ function MulticamPlayer({ asset, links, fps = 25 }) {
     return { timelineStart: start, timelineDuration: end - start };
   }, [links]);
 
-  // Initialize audio context and tracks
+  // Initialize
   useEffect(() => {
-    // Create Web Audio API context
-    audioContextRef.current = new (window.AudioContext || window.webkitAudioContext)();
-
+    const videoTrackIndices = Object.keys(organizedTracks.video).map(Number).sort((a, b) => a - b);
     const audioTrackIndices = Object.keys(organizedTracks.audio).map(Number).sort((a, b) => a - b);
-    setAudioTracks(audioTrackIndices);
+
+    setAvailableVideoTracks(videoTrackIndices);
+    setAvailableAudioTracks(audioTrackIndices);
+
+    // Set default active tracks to first available
+    if (videoTrackIndices.length > 0 && !videoTrackIndices.includes(activeVideoTrack)) {
+      setActiveVideoTrack(videoTrackIndices[0]);
+    }
+    if (audioTrackIndices.length > 0 && !audioTrackIndices.includes(activeAudioTrack)) {
+      setActiveAudioTrack(audioTrackIndices[0]);
+    }
+
     const durationSeconds = timelineDuration / fps;
-    console.log(`[MulticamPlayer WebCodecs] Initialized: FPS=${fps}, Timeline=${timelineStart}-${timelineStart + timelineDuration}, Duration=${timelineDuration} frames (${durationSeconds.toFixed(2)}s)`);
     setDuration(durationSeconds);
     setLoading(false);
 
-    return () => {
-      // Cleanup audio context
-      if (audioContextRef.current) {
-        audioContextRef.current.close();
-      }
-    };
-  }, [organizedTracks, timelineStart, timelineDuration, fps]);
+    console.log('=== MULTICAM INITIALIZED ===');
+    console.log(`Timeline: ${timelineStart} to ${timelineStart + timelineDuration} frames (${durationSeconds.toFixed(2)}s)`);
+    console.log(`Video tracks: ${videoTrackIndices.join(', ')}`);
+    console.log(`Audio tracks: ${audioTrackIndices.join(', ')}`);
+
+  }, [organizedTracks, timelineDuration, fps, timelineStart]);
 
   /**
    * Get the active clip for a given track at the current playhead position
    */
-  const getActiveClip = (trackClips, playheadFrame) => {
+  const getActiveClip = useCallback((trackClips, playheadFrame) => {
     if (!trackClips) return null;
     return trackClips.find(clip =>
       playheadFrame >= clip.timeline_start && playheadFrame < clip.timeline_end
     );
-  };
+  }, []);
 
   /**
    * Calculate the source time for a clip given the playhead position
    */
-  const calculateSourceTime = (clip, playheadFrame) => {
+  const calculateSourceTime = useCallback((clip, playheadFrame) => {
     const relativeFrame = playheadFrame - clip.timeline_start;
     const sourceFrame = clip.source_in + relativeFrame;
     return sourceFrame / fps;
-  };
+  }, [fps]);
 
   /**
-   * Demux video file and get codec configuration
-   * Returns: { config, samples, duration }
+   * Sync video and audio to the current timeline position
    */
-  const demuxVideoFile = async (filePath) => {
-    // Check cache first
-    if (demuxerCacheRef.current.has(filePath)) {
-      return demuxerCacheRef.current.get(filePath);
-    }
+  const syncToTime = useCallback(async (timelineTime, shouldPlay = false) => {
+    if (isSeeking.current) return;
+    isSeeking.current = true;
 
-    return new Promise((resolve, reject) => {
-      const mp4box = MP4Box.createFile();
-      const samples = [];
-      let config = null;
+    try {
+      const normalizedFrame = Math.floor(timelineTime * fps);
+      const playheadFrame = timelineStart + normalizedFrame;
 
-      mp4box.onError = (e) => reject(e);
+      const video = videoRef.current;
+      const audio = audioRef.current;
 
-      mp4box.onReady = (info) => {
-        console.log(`[Demuxer] ${filePath.split('/').pop()}: ${info.duration / info.timescale}s, ${info.videoTracks.length} video tracks`);
+      // Sync video
+      const videoClips = organizedTracks.video[activeVideoTrack];
+      const videoClip = getActiveClip(videoClips, playheadFrame);
 
-        const videoTrack = info.videoTracks[0];
-        if (!videoTrack) {
-          reject(new Error('No video track found'));
-          return;
+      if (video && videoClip) {
+        const sourceTime = calculateSourceTime(videoClip, playheadFrame);
+
+        if (videoClip.id !== currentVideoClipRef.current?.id) {
+          currentVideoClipRef.current = videoClip;
+          setCurrentVideoClip(videoClip);
+          video.src = `local-video://${videoClip.file_path}`;
+          await new Promise(resolve => {
+            video.onloadeddata = resolve;
+            video.onerror = resolve;
+          });
         }
 
-        // Extract codec configuration
-        config = {
-          codec: videoTrack.codec,
-          codedWidth: videoTrack.video.width,
-          codedHeight: videoTrack.video.height,
-          description: getDescription(videoTrack)
-        };
+        video.currentTime = sourceTime;
+      } else if (video) {
+        video.pause();
+        currentVideoClipRef.current = null;
+        setCurrentVideoClip(null);
+      }
 
-        // Start extracting samples
-        mp4box.setExtractionOptions(videoTrack.id, null, { nbSamples: 1000000 });
-        mp4box.start();
-      };
+      // Sync audio
+      const audioClips = organizedTracks.audio[activeAudioTrack];
+      const audioClip = getActiveClip(audioClips, playheadFrame);
 
-      mp4box.onSamples = (trackId, ref, videoSamples) => {
-        samples.push(...videoSamples);
-      };
+      if (audio && audioClip) {
+        const sourceTime = calculateSourceTime(audioClip, playheadFrame);
 
-      // Fetch file and feed to mp4box
-      fetch(`file://${filePath}`)
-        .then(response => response.arrayBuffer())
-        .then(buffer => {
-          buffer.fileStart = 0;
-          mp4box.appendBuffer(buffer);
-          mp4box.flush();
+        if (audioClip.id !== currentAudioClipRef.current?.id) {
+          currentAudioClipRef.current = audioClip;
+          setCurrentAudioClip(audioClip);
+          audio.src = `local-video://${audioClip.file_path}`;
+          console.log(`[Audio] Loading: ${audioClip.clean_name}, source_in=${audioClip.source_in}`);
+          await new Promise(resolve => {
+            audio.onloadeddata = resolve;
+            audio.onerror = resolve;
+          });
+        }
 
-          const result = { config, samples, duration: 0 };
-          demuxerCacheRef.current.set(filePath, result);
-          resolve(result);
+        audio.currentTime = sourceTime;
+        console.log(`[Audio] Seeking to ${sourceTime.toFixed(3)}s`);
+      } else if (audio) {
+        audio.pause();
+        currentAudioClipRef.current = null;
+        setCurrentAudioClip(null);
+      }
+
+      // Wait for both to be ready
+      await Promise.all([
+        video && new Promise(resolve => {
+          if (video.readyState >= 2) resolve();
+          else {
+            video.addEventListener('canplay', resolve, { once: true });
+            setTimeout(resolve, 200);
+          }
+        }),
+        audio && new Promise(resolve => {
+          if (audio.readyState >= 2) resolve();
+          else {
+            audio.addEventListener('canplay', resolve, { once: true });
+            setTimeout(resolve, 200);
+          }
         })
-        .catch(reject);
+      ].filter(Boolean));
 
-      function getDescription(track) {
-        const trak = mp4box.getTrackById(track.id);
-        for (const entry of trak.mdia.minf.stbl.stsd.entries) {
-          if (entry.avcC || entry.hvcC || entry.vpcC || entry.av1C) {
-            const stream = new DataStream(undefined, 0, DataStream.BIG_ENDIAN);
-            if (entry.avcC) {
-              entry.avcC.write(stream);
-            } else if (entry.hvcC) {
-              entry.hvcC.write(stream);
-            } else if (entry.vpcC) {
-              entry.vpcC.write(stream);
-            } else if (entry.av1C) {
-              entry.av1C.write(stream);
-            }
-            return new Uint8Array(stream.buffer, 8);
-          }
-        }
-        return null;
+      // Start both together
+      if (shouldPlay) {
+        if (video && currentVideoClipRef.current) video.play().catch(() => {});
+        if (audio && currentAudioClipRef.current) audio.play().catch(() => {});
       }
-    });
-  };
+
+    } finally {
+      isSeeking.current = false;
+    }
+  }, [fps, timelineStart, activeVideoTrack, activeAudioTrack, organizedTracks, getActiveClip, calculateSourceTime]);
 
   /**
-   * Decode and render a specific video frame
+   * Correct audio drift - sync audio to video master clock
    */
-  const renderVideoFrame = async (clip, targetTime) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
+  const correctAudioDrift = useCallback((playheadFrame) => {
+    const DRIFT_THRESHOLD = 0.05;
 
-    const ctx = canvas.getContext('2d');
+    const audio = audioRef.current;
+    const audioClip = currentAudioClipRef.current;
 
-    console.log(`[WebCodecs Video] Rendering frame at ${targetTime.toFixed(2)}s from ${clip.clean_name}`);
+    if (!audio || !audioClip || audio.paused) return;
 
-    try {
-      // Defensive: ensure we have a valid file path
-      if (!clip.file_path) {
-        console.warn('[WebCodecs Video] Missing file_path for clip, clearing canvas');
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        return;
-      }
-      // Reuse video element or create new one
-      let video = videoElementRef.current;
-      if (!video) {
-        video = document.createElement('video');
-        video.muted = true;
-        videoElementRef.current = video;
-      }
+    const expectedSourceTime = calculateSourceTime(audioClip, playheadFrame);
+    const actualTime = audio.currentTime;
+    const drift = actualTime - expectedSourceTime;
 
-      const newSrc = `file://${clip.file_path}`;
-
-      // Only reload if different source
-      if (video.src !== newSrc) {
-        video.src = newSrc;
-        await new Promise((resolve, reject) => {
-          const timeout = setTimeout(() => reject(new Error('Video load timeout')), 5000);
-          video.addEventListener('loadeddata', () => {
-            clearTimeout(timeout);
-            resolve();
-          }, { once: true });
-          video.addEventListener('error', (e) => {
-            clearTimeout(timeout);
-            reject(e);
-          }, { once: true });
-        });
-      }
-
-      // Seek to target time
-      video.currentTime = targetTime;
-      await new Promise((resolve, reject) => {
-        const timeout = setTimeout(() => reject(new Error('Video seek timeout')), 3000);
-        video.addEventListener('seeked', () => {
-          clearTimeout(timeout);
-          // Draw frame to canvas
-          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-          resolve();
-        }, { once: true });
-        video.addEventListener('error', (e) => {
-          clearTimeout(timeout);
-          reject(e);
-        }, { once: true });
-      });
-    } catch (error) {
-      console.error(`[WebCodecs Video] Error rendering frame:`, error);
-      // Clear canvas on error to avoid painting corrupted state
-      try {
-        const canvas = canvasRef.current;
-        if (canvas) canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
-      } catch (e) {
-        // ignore
-      }
+    if (Math.abs(drift) > DRIFT_THRESHOLD) {
+      console.log(`[Audio] Drift: ${(drift * 1000).toFixed(0)}ms, correcting`);
+      audio.currentTime = expectedSourceTime;
     }
-  };
+  }, [calculateSourceTime]);
 
   /**
-   * Demux and decode audio file, schedule playback
+   * Update timeline display during playback
    */
-  const playAudioClip = async (trackIndex, clip, targetTime, startTime) => {
-    if (mutedTracks.has(trackIndex)) return;
-
-    const audioContext = audioContextRef.current;
-    if (!audioContext) return;
-
-    console.log(`[WebCodecs Audio Track ${trackIndex}] Playing ${clip.clean_name} from ${targetTime.toFixed(2)}s`);
-
-    try {
-      // Fetch and decode audio file
-      const response = await fetch(`file://${clip.file_path}`);
-      if (!response.ok) {
-        throw new Error(`Failed to fetch: ${response.status}`);
-      }
-
-      const arrayBuffer = await response.arrayBuffer();
-      const audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
-
-      // Validate targetTime
-      if (targetTime >= audioBuffer.duration) {
-        console.warn(`[WebCodecs Audio Track ${trackIndex}] Target time ${targetTime.toFixed(2)}s exceeds duration ${audioBuffer.duration.toFixed(2)}s`);
-        return;
-      }
-
-      // Create buffer source node
-      const source = audioContext.createBufferSource();
-      source.buffer = audioBuffer;
-      source.connect(audioContext.destination);
-
-      // Schedule playback at precise time
-      const when = startTime || audioContext.currentTime;
-      const offset = Math.max(0, Math.min(targetTime, audioBuffer.duration - 0.001));
-      source.start(when, offset);
-
-      // Store reference
-      audioSourceNodesRef.current[trackIndex] = source;
-
-      console.log(`[WebCodecs Audio Track ${trackIndex}] Scheduled at context time ${when.toFixed(3)}s, offset ${offset.toFixed(2)}s`);
-    } catch (error) {
-      console.error(`[WebCodecs Audio Track ${trackIndex}] Error:`, error.message);
-    }
-  };
-
-  /**
-   * Update active clips based on timeline position
-   */
-  const updateActiveClips = async (timelineTime) => {
-    const normalizedFrame = Math.floor(timelineTime * fps);
-    const playheadFrame = timelineStart + normalizedFrame;
-
-    // Update video clip
-    const videoClips = organizedTracks.video[activeVideoTrack];
-    const newVideoClip = getActiveClip(videoClips, playheadFrame);
-
-    if (newVideoClip && newVideoClip.id !== currentVideoClipRef.current?.id) {
-      const targetTime = calculateSourceTime(newVideoClip, playheadFrame);
-      currentVideoClipRef.current = newVideoClip;
-      setCurrentVideoClip(newVideoClip);
-      try {
-        await renderVideoFrame(newVideoClip, targetTime);
-      } catch (err) {
-        console.error('[MulticamPlayer] renderVideoFrame failed:', err);
-      }
-    } else if (!newVideoClip && currentVideoClipRef.current) {
-      currentVideoClipRef.current = null;
-      setCurrentVideoClip(null);
-      // Clear canvas
-      const canvas = canvasRef.current;
-      if (canvas) {
-        const ctx = canvas.getContext('2d');
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-      }
-    }
-
-    // Update audio clips - use for...of instead of forEach for proper async handling
-    for (const trackIndex of audioTracks) {
-      const audioClips = organizedTracks.audio[trackIndex];
-      const newAudioClip = getActiveClip(audioClips, playheadFrame);
-
-      if (newAudioClip && newAudioClip.id !== currentAudioClipsRef.current[trackIndex]?.id) {
-        // Stop current audio for this track
-        const currentSource = audioSourceNodesRef.current[trackIndex];
-        if (currentSource) {
-          try {
-            currentSource.stop();
-          } catch (e) {
-            // Already stopped
-          }
-          delete audioSourceNodesRef.current[trackIndex];
-        }
-
-        // Start new clip
-        const targetTime = calculateSourceTime(newAudioClip, playheadFrame);
-        currentAudioClipsRef.current[trackIndex] = newAudioClip;
-
-        if (isPlaying) {
-          try {
-            await playAudioClip(trackIndex, newAudioClip, targetTime);
-          } catch (err) {
-            console.error(`[MulticamPlayer] playAudioClip error (track ${trackIndex}):`, err);
-          }
-        }
-      } else if (!newAudioClip && currentAudioClipsRef.current[trackIndex]) {
-        // Stop audio for this track
-        const currentSource = audioSourceNodesRef.current[trackIndex];
-        if (currentSource) {
-          try {
-            currentSource.stop();
-          } catch (e) {
-            // Already stopped
-          }
-          delete audioSourceNodesRef.current[trackIndex];
-        }
-        delete currentAudioClipsRef.current[trackIndex];
-      }
-    }
-  };
-
-  /**
-   * Playback loop - renders frames at exact times
-   */
-  const playbackLoop = async (timestamp) => {
+  const updateTimeDisplay = useCallback(() => {
     if (!isPlaying) return;
 
-    const elapsedMs = timestamp - playbackStartTimeRef.current;
-    const elapsedSeconds = elapsedMs / 1000;
-    const newTime = playbackStartPositionRef.current + elapsedSeconds;
+    const video = videoRef.current;
+    if (video && currentVideoClipRef.current) {
+      const clip = currentVideoClipRef.current;
+      const sourceFrame = Math.floor(video.currentTime * fps);
+      const relativeFrame = sourceFrame - clip.source_in;
+      const playheadFrame = clip.timeline_start + relativeFrame;
+      const normalizedFrame = playheadFrame - timelineStart;
+      const timelineTime = normalizedFrame / fps;
 
-    if (newTime < duration) {
-      playbackTimeRef.current = newTime;
-      setCurrentTime(newTime);
+      if (timelineTime >= 0 && timelineTime <= duration) {
+        playbackTimeRef.current = timelineTime;
+        setCurrentTime(timelineTime);
 
-      // Render current frame
-      const normalizedFrame = Math.floor(newTime * fps);
-      const playheadFrame = timelineStart + normalizedFrame;
-      const videoClips = organizedTracks.video[activeVideoTrack];
-      const currentClip = getActiveClip(videoClips, playheadFrame);
+        // Correct audio drift periodically
+        if (Math.floor(normalizedFrame) % 15 === 0) {
+          correctAudioDrift(playheadFrame);
+        }
 
-      if (currentClip) {
-        const targetTime = calculateSourceTime(currentClip, playheadFrame);
+        // Check if we need to switch clips
+        const videoClips = organizedTracks.video[activeVideoTrack];
+        const newClip = getActiveClip(videoClips, playheadFrame);
 
-        // Only render if we need a new clip or significant time jump
-        if (currentClip.id !== currentVideoClipRef.current?.id) {
-          try {
-            await renderVideoFrame(currentClip, targetTime);
-            currentVideoClipRef.current = currentClip;
-            setCurrentVideoClip(currentClip);
-          } catch (err) {
-            console.error('[MulticamPlayer] playback render error:', err);
-          }
+        if (newClip && newClip.id !== clip.id) {
+          syncToTime(timelineTime, true);
         }
       }
-
-      animationFrameRef.current = requestAnimationFrame(playbackLoop);
-    } else {
-      setIsPlaying(false);
-      playbackTimeRef.current = duration;
-      setCurrentTime(duration);
     }
-  };
+
+    animationFrameRef.current = requestAnimationFrame(updateTimeDisplay);
+  }, [isPlaying, fps, timelineStart, duration, activeVideoTrack, organizedTracks, getActiveClip, syncToTime, correctAudioDrift]);
 
   /**
    * Handle play/pause
    */
-  useEffect(() => {
-    const startPlayback = async () => {
-      if (isPlaying) {
-        playbackStartTimeRef.current = performance.now();
-        playbackStartPositionRef.current = playbackTimeRef.current;
-
-        // Resume audio context
-        if (audioContextRef.current?.state === 'suspended') {
-          await audioContextRef.current.resume();
-        }
-
-        // Start playback loop
-        animationFrameRef.current = requestAnimationFrame(playbackLoop);
-
-        // Start all audio clips at current position
-        const normalizedFrame = Math.floor(playbackTimeRef.current * fps);
-        const playheadFrame = timelineStart + normalizedFrame;
-
-        for (const trackIndex of audioTracks) {
-          const audioClips = organizedTracks.audio[trackIndex];
-          const currentClip = getActiveClip(audioClips, playheadFrame);
-
-          if (currentClip) {
-            const targetTime = calculateSourceTime(currentClip, playheadFrame);
-            currentAudioClipsRef.current[trackIndex] = currentClip;
-            await playAudioClip(trackIndex, currentClip, targetTime);
-          }
-        }
-      } else {
-        // Stop playback loop
-        if (animationFrameRef.current) {
-          cancelAnimationFrame(animationFrameRef.current);
-          animationFrameRef.current = null;
-        }
-
-        // Stop all audio
-        Object.values(audioSourceNodesRef.current).forEach(source => {
-          try {
-            source.stop();
-          } catch (e) {
-            // Already stopped
-          }
-        });
-        audioSourceNodesRef.current = {};
-      }
-    };
-
-    startPlayback();
-
-    return () => {
+  const handlePlayPause = useCallback(async () => {
+    if (isPlaying) {
+      setIsPlaying(false);
       if (animationFrameRef.current) {
         cancelAnimationFrame(animationFrameRef.current);
       }
-    };
-  }, [isPlaying, duration, audioTracks, mutedTracks, activeVideoTrack, organizedTracks, timelineStart, fps]);
+      videoRef.current?.pause();
+      audioRef.current?.pause();
+    } else {
+      setIsPlaying(true);
+      await syncToTime(playbackTimeRef.current, true);
+      animationFrameRef.current = requestAnimationFrame(updateTimeDisplay);
+    }
+  }, [isPlaying, syncToTime, updateTimeDisplay]);
+
+  /**
+   * Handle seeking
+   */
+  const handleSeek = useCallback(async (newTime) => {
+    playbackTimeRef.current = newTime;
+    setCurrentTime(newTime);
+
+    const wasPlaying = isPlaying;
+    videoRef.current?.pause();
+    audioRef.current?.pause();
+
+    await syncToTime(newTime, wasPlaying);
+
+    if (wasPlaying) {
+      animationFrameRef.current = requestAnimationFrame(updateTimeDisplay);
+    }
+  }, [isPlaying, syncToTime, updateTimeDisplay]);
+
+  /**
+   * Get live timeline position from video element
+   */
+  const getLiveTimelinePosition = () => {
+    const video = videoRef.current;
+    const clip = currentVideoClipRef.current;
+
+    if (video && clip && video.currentTime > 0) {
+      const sourceFrame = Math.floor(video.currentTime * fps);
+      const relativeFrame = sourceFrame - clip.source_in;
+      const playheadFrame = clip.timeline_start + relativeFrame;
+      const normalizedFrame = playheadFrame - timelineStart;
+      const pos = normalizedFrame / fps;
+      console.log(`[getLivePosition] video.currentTime=${video.currentTime.toFixed(2)}, calculated pos=${pos.toFixed(2)}`);
+      return Math.max(0, pos);
+    }
+
+    console.log(`[getLivePosition] fallback to playbackTimeRef=${playbackTimeRef.current.toFixed(2)}`);
+    return playbackTimeRef.current;
+  };
 
   /**
    * Handle video track change
    */
   useEffect(() => {
     if (!loading) {
-      updateActiveClips(currentTime);
+      const currentPos = getLiveTimelinePosition();
+      console.log(`[Track Change] Video track -> ${activeVideoTrack}, position: ${currentPos.toFixed(2)}s`);
+      currentVideoClipRef.current = null; // Force reload
+      syncToTime(currentPos, isPlaying);
     }
   }, [activeVideoTrack]);
+
+  /**
+   * Handle audio track change
+   */
+  useEffect(() => {
+    if (!loading) {
+      const currentPos = getLiveTimelinePosition();
+      console.log(`[Track Change] Audio track -> ${activeAudioTrack}, position: ${currentPos.toFixed(2)}s`);
+      currentAudioClipRef.current = null; // Force reload
+      syncToTime(currentPos, isPlaying);
+    }
+  }, [activeAudioTrack]);
 
   /**
    * Initial load
    */
   useEffect(() => {
-    if (!loading) {
-      updateActiveClips(0);
+    if (!loading && duration > 0) {
+      syncToTime(0, false);
     }
-  }, [loading]);
-
-  /**
-   * Handle seeking
-   */
-  const handleSeek = async (newTime) => {
-    playbackTimeRef.current = newTime;
-    setCurrentTime(newTime);
-    await updateActiveClips(newTime);
-  };
-
-  /**
-   * Toggle mute for an audio track
-   */
-  const toggleMute = (trackIndex) => {
-    setMutedTracks(prev => {
-      const newSet = new Set(prev);
-      if (newSet.has(trackIndex)) {
-        newSet.delete(trackIndex);
-      } else {
-        newSet.add(trackIndex);
-        // Stop audio for this track
-        const source = audioSourceNodesRef.current[trackIndex];
-        if (source) {
-          source.stop();
-          delete audioSourceNodesRef.current[trackIndex];
-        }
-      }
-      return newSet;
-    });
-  };
-
-  const formatTimecode = (seconds) => {
-    if (isNaN(seconds)) return '00:00:00:00';
-    const h = Math.floor(seconds / 3600);
-    const m = Math.floor((seconds % 3600) / 60);
-    const s = Math.floor(seconds % 60);
-    const f = Math.floor((seconds % 1) * fps);
-    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}:${String(f).padStart(2, '0')}`;
-  };
+  }, [loading, duration]);
 
   if (loading) {
-    return <div className="text-center py-8 text-resolveTextMuted">Loading WebCodecs Multicam Player...</div>;
+    return <div className="text-center py-8 text-resolveTextMuted">Loading Multicam Player...</div>;
   }
-
-  const videoTrackIndices = Object.keys(organizedTracks.video).map(Number).sort((a, b) => a - b);
 
   return (
     <div className="space-y-4">
-      {/* Video Display - Canvas for WebCodecs rendering */}
-      <div className="bg-black rounded aspect-video flex items-center justify-center relative">
-        <canvas
-          ref={canvasRef}
-          width={1920}
-          height={1080}
+      {/* Video Display */}
+      <div className="bg-black rounded aspect-video flex items-center justify-center">
+        <video
+          ref={videoRef}
           className="w-full h-full object-contain"
+          muted
+          playsInline
         />
-
-        {/* Timecode Overlay */}
-        <div className="absolute top-2 left-2 bg-black bg-opacity-75 px-2 py-1 rounded text-xs font-mono text-white">
-          {formatTimecode(currentTime)} / {formatTimecode(duration)}
-        </div>
-
-        {/* WebCodecs Badge */}
-        <div className="absolute top-2 right-2 bg-green-600 bg-opacity-75 px-2 py-1 rounded text-xs font-bold text-white">
-          WebCodecs
-        </div>
-
-        {/* Current Clip Info */}
-        {currentVideoClip && (
-          <div className="absolute bottom-2 left-2 bg-black bg-opacity-75 px-2 py-1 rounded text-xs text-white">
-            V{activeVideoTrack}: {currentVideoClip.clean_name}
-          </div>
-        )}
+        <audio ref={audioRef} />
       </div>
 
       {/* Transport Controls */}
@@ -593,7 +379,7 @@ function MulticamPlayer({ asset, links, fps = 25 }) {
         {/* Play/Pause Button */}
         <div className="flex items-center justify-center">
           <button
-            onClick={() => setIsPlaying(!isPlaying)}
+            onClick={handlePlayPause}
             className="px-6 py-2 bg-resolveAccent hover:bg-resolveAccentHover text-white rounded font-medium transition"
           >
             {isPlaying ? '⏸ Pause' : '▶ Play'}
@@ -603,9 +389,9 @@ function MulticamPlayer({ asset, links, fps = 25 }) {
 
       {/* Video Track Selector */}
       <div className="bg-resolvePanel rounded p-3">
-        <h4 className="text-xs font-semibold text-resolveAccent uppercase mb-2">Video Tracks</h4>
+        <h4 className="text-xs font-semibold text-resolveAccent uppercase mb-2">Video Track</h4>
         <div className="flex flex-wrap gap-2">
-          {videoTrackIndices.map(trackIndex => (
+          {availableVideoTracks.map(trackIndex => (
             <button
               key={trackIndex}
               onClick={() => setActiveVideoTrack(trackIndex)}
@@ -621,21 +407,21 @@ function MulticamPlayer({ asset, links, fps = 25 }) {
         </div>
       </div>
 
-      {/* Audio Mixer */}
+      {/* Audio Track Selector */}
       <div className="bg-resolvePanel rounded p-3">
-        <h4 className="text-xs font-semibold text-resolveAccent uppercase mb-2">Audio Tracks (Web Audio API)</h4>
+        <h4 className="text-xs font-semibold text-resolveAccent uppercase mb-2">Audio Track</h4>
         <div className="flex flex-wrap gap-2">
-          {audioTracks.map(trackIndex => (
+          {availableAudioTracks.map(trackIndex => (
             <button
               key={trackIndex}
-              onClick={() => toggleMute(trackIndex)}
+              onClick={() => setActiveAudioTrack(trackIndex)}
               className={`px-3 py-1.5 rounded text-xs font-medium transition ${
-                mutedTracks.has(trackIndex)
-                  ? 'bg-resolvePanelLight text-resolveTextMuted'
-                  : 'bg-resolveAccent text-white'
+                activeAudioTrack === trackIndex
+                  ? 'bg-amber-500 text-white'
+                  : 'bg-resolvePanelLight text-resolveText hover:bg-resolveBorder'
               }`}
             >
-              {mutedTracks.has(trackIndex) ? '🔇' : '🔊'} A{trackIndex}
+              A{trackIndex}
             </button>
           ))}
         </div>

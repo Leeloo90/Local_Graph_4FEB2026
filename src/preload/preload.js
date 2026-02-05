@@ -203,6 +203,13 @@ contextBridge.exposeInMainWorld('api', {
   getMulticamStructure: (multicamId) => ipcRenderer.invoke('media:get-multicam-structure', multicamId),
 
   /**
+   * Read a local file into an ArrayBuffer via main process (avoids file:// fetch)
+   * @param {string} filePath
+   * @returns {Promise<ArrayBuffer>}
+   */
+  readFileBuffer: (filePath) => ipcRenderer.invoke('file:read-buffer', filePath),
+
+  /**
    * Create multicam from parsed XML data
    * @param {string} projectId
    * @param {string} binId
